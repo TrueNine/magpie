@@ -459,8 +459,9 @@ func pricesOf(cycle, days14 map[[2]string]*spent) map[[2]string]*spent {
 // members now (a group in it, its members too), by group id.
 func groupModels() map[string]map[string][]string {
 	out := map[string]map[string][]string{}
+	findGroup := provider.GroupCatalogFinder()
 	for _, g := range provider.Groups() {
-		_, ms, ok := provider.FindGroup(g.Ref())
+		_, ms, ok := findGroup(g.Ref())
 		if !ok {
 			continue
 		}

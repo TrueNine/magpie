@@ -1563,11 +1563,23 @@ func groupNamed(all []Group, id string) (string, bool) {
 // GroupFinder is FindGroup for looking up many: every provider's models
 // are read once, when the first group is looked up, not again for each.
 func GroupFinder() func(id string) (Group, []Member, bool) {
+	return groupFinder(false)
+}
+
+// GroupCatalogFinder is GroupFinder for callers that only need each group's
+// unique members (without Also alternate paths) and can reuse completed
+// subgroup walks.
+func GroupCatalogFinder() func(id string) (Group, []Member, bool) {
+	return groupFinder(true)
+}
+
+func groupFinder(memoize bool) func(id string) (Group, []Member, bool) {
 	var (
-		entries []Entry
-		all     []Group
-		find    entryOf
-		read    bool
+		entries       []Entry
+		all           []Group
+		find          entryOf
+		catalogGroups map[string]*Group
+		read          bool
 	)
 	return func(id string) (Group, []Member, bool) {
 		// the mark Claude Code puts on a 1M window rides on the group's
@@ -1580,11 +1592,20 @@ func GroupFinder() func(id string) (Group, []Member, bool) {
 		if !read {
 			entries, read = providerEntries(), true
 			all, find = sharedGroupsIn(entries), heldFrom("entries by", entries, entriesBy)
+			if memoize {
+				catalogGroups = make(map[string]*Group, len(all))
+				for i := range all {
+					g := &all[i]
+					if !g.Hidden && catalogGroups[g.ID] == nil {
+						catalogGroups[g.ID] = g
+					}
+				}
+			}
 		}
 		if g, ok := routedGroupOf(all, gid); ok && !g.Disabled {
 			groupsFound.Add(1)
 			g = cloneGroup(g)
-			return g, membersFound(entries, find, all, g, disabledNow(), nil), true
+			return g, walkGroupMembers(entries, find, all, g, disabledNow(), nil, catalogGroups), true
 		}
 		return Group{}, nil, false
 	}

@@ -34,6 +34,48 @@ func TestCatalogPrunesRepeatedGroupPathWithoutLosingRuleTargets(t *testing.T) {
 	}
 }
 
+func TestGroupCatalogFinderPrunesRepeatedGroupPaths(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("USERPROFILE", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", "")
+
+	save := func(p Provider, gs ...Group) {
+		t.Helper()
+		if _, err := Add(p); err != nil {
+			t.Fatalf("Add provider: %v", err)
+		}
+		for _, g := range gs {
+			if err := SaveGroup(g); err != nil {
+				t.Fatalf("SaveGroup %s: %v", g.ID, err)
+			}
+		}
+	}
+	save(
+		Provider{ID: "relay", Chat: "https://example.com/v1/chat/completions", Key: "sk-test", Models: []string{"chat"}},
+		Group{ID: "leaf", Members: []string{"relay/chat"}},
+		Group{ID: "left", Members: []string{"group/leaf"}},
+		Group{ID: "right", Members: []string{"group/leaf"}},
+		Group{ID: "diamond", Members: []string{"group/left", "group/right"}},
+		Group{ID: "root", Members: []string{"group/diamond", "group/leaf"}},
+	)
+
+	_, catalogMembers, ok := GroupCatalogFinder()("group/root")
+	if !ok {
+		t.Fatal("GroupCatalogFinder did not find group/root")
+	}
+	if len(catalogMembers) != 1 || len(catalogMembers[0].Also) != 1 || catalogMembers[0].Also[0].ID != "group/leaf" {
+		t.Fatalf("GroupCatalogFinder did not prune repeated diamond paths: %+v", catalogMembers)
+	}
+
+	_, routedMembers, ok := GroupFinder()("group/root")
+	if !ok {
+		t.Fatal("GroupFinder did not find group/root")
+	}
+	if len(routedMembers) != 1 || len(routedMembers[0].Also) != 2 {
+		t.Fatalf("GroupFinder lost an alternate path: %+v", routedMembers)
+	}
+}
+
 // Vendors spell the same model differently; a group magpie finds joins
 // them all.
 func TestAutoGroupsSameModel(t *testing.T) {
