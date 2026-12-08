@@ -11,12 +11,12 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
 	"github.com/yetone/magpie/internal/agent"
 	"github.com/yetone/magpie/internal/edit"
+	"github.com/yetone/magpie/internal/filelock"
 )
 
 // A library plugin given to an agent that has a plugin system of its own
@@ -88,8 +88,9 @@ var nativeBin = func(a *agent.Agent) string {
 	return ctxBin(a)
 }
 
-// nativeMu keeps one native delivery at a time.
-var nativeMu sync.Mutex
+// Keep marketplace writes, installs and rendered-copy cleanup serialized,
+// including a Sync started by the CLI while the daemon is syncing.
+var nativeMu = filelock.Mutex{Path: func() string { return nativeStateFile() + ".lock" }}
 
 func nativeStateFile() string { return filepath.Join(Dir(), "plugin-native.json") }
 
@@ -268,9 +269,37 @@ func (l *Library) nativeFor(id string) []*Plugin {
 	return out
 }
 
+// nativeSources prepares the marketplace copies before its index points
+// to them. It leaves an unsigned plugin pointed at its original folder.
+func (l *Library) nativeSources() (map[string]string, error) {
+	sources := map[string]string{}
+	for _, b := range l.Plugins {
+		if !l.nativeWhole(b) || b.Off {
+			continue
+		}
+		if files := l.nativeMCP(b); len(files) > 0 {
+			source := nativeMCPSource(b, files)
+			if err := renderNativeMCP(b, source, files); err != nil {
+				return nil, fmt.Errorf("rendering plugin %s: %w", b.Name, err)
+			}
+			sources[b.Name] = source
+		}
+	}
+	return sources, nil
+}
+
+// nativeDeliveryToken includes which files a marketplace lane delivered.
+// Cowork copies the original instead, from its own marketplace.
+func nativeDeliveryToken(b *Plugin, lane, source string) string {
+	if source != "" && (lane == "claude" || lane == "codex") {
+		return nativeToken(b) + "|" + source
+	}
+	return nativeToken(b)
+}
+
 // writeNativeMarket writes the library's plugins folder's marketplace.json,
 // the plugins that can go whole in it.
-func (l *Library) writeNativeMarket() error {
+func (l *Library) writeNativeMarket(sources map[string]string) error {
 	type entry struct {
 		Name        string `json:"name"`
 		Source      string `json:"source"`
@@ -280,7 +309,11 @@ func (l *Library) writeNativeMarket() error {
 	list := []entry{}
 	for _, b := range l.Plugins {
 		if l.nativeWhole(b) {
-			list = append(list, entry{Name: b.Name, Source: "./" + b.Name, Version: b.Version, Description: b.Description})
+			source := sources[b.Name]
+			if source == "" {
+				source = "./" + b.Name
+			}
+			list = append(list, entry{Name: b.Name, Source: source, Version: b.Version, Description: b.Description})
 		}
 	}
 	slices.SortFunc(list, func(a, b entry) int { return strings.Compare(a.Name, b.Name) })
@@ -318,12 +351,15 @@ func syncNative(all []*Target, res *Result) (changed bool) {
 		return false
 	}
 	var wants map[string]map[string]*Plugin
+	var sources map[string]string
 	mu.Lock()
 	l, err := load()
 	if err == nil {
 		wants, st.Elsewhere = l.nativeWants(lanes)
 		if len(l.Plugins) > 0 || len(st.Given) > 0 {
-			err = l.writeNativeMarket()
+			if sources, err = l.nativeSources(); err == nil {
+				err = l.writeNativeMarket(sources)
+			}
 		}
 	}
 	mu.Unlock()
@@ -331,6 +367,7 @@ func syncNative(all []*Target, res *Result) (changed bool) {
 		res.Problems = append(res.Problems, Problem{Agent: "library", What: "plugins", Error: err.Error()})
 		return false
 	}
+	problemsBefore := len(res.Problems)
 	b := newBackups()
 	st.Lanes = map[string]string{}
 	for _, ln := range lanes {
@@ -343,7 +380,7 @@ func syncNative(all []*Target, res *Result) (changed bool) {
 		want := wants[ln.key]
 		st.Wanted[ln.key] = map[string]string{}
 		for name, p := range want {
-			st.Wanted[ln.key][name] = nativeToken(p)
+			st.Wanted[ln.key][name] = nativeDeliveryToken(p, ln.key, sources[name])
 		}
 		keep := func() bool {
 			for _, p := range ln.files {
@@ -371,7 +408,7 @@ func syncNative(all []*Target, res *Result) (changed bool) {
 		}
 		for _, name := range slices.Sorted(maps.Keys(want)) {
 			p := want[name]
-			tok := nativeToken(p)
+			tok := nativeDeliveryToken(p, ln.key, sources[name])
 			on, err := ln.has(name)
 			if err != nil {
 				// unknown: nothing is installed over it
@@ -407,6 +444,11 @@ func syncNative(all []*Target, res *Result) (changed bool) {
 	if err := st.save(); err != nil {
 		res.fail("library", "plugins", err)
 	}
+	if len(res.Problems) == problemsBefore {
+		if err := pruneNativeMCP(sources); err != nil {
+			res.fail("library", "plugins", err)
+		}
+	}
 	if b.dir != "" {
 		res.Backup = b.dir
 	}
@@ -425,12 +467,22 @@ func (l *Library) kickNative() {
 	if err != nil {
 		return
 	}
+	sources := map[string]string{}
 	for key, id := range st.Lanes {
 		want := map[string]string{}
 		for _, b := range l.nativeFor(id) {
-			if !slices.Contains(st.Elsewhere[key], b.Name) {
-				want[b.Name] = nativeToken(b)
+			if slices.Contains(st.Elsewhere[key], b.Name) {
+				continue
 			}
+			if key == "claude" || key == "codex" {
+				if _, ok := sources[b.Name]; !ok {
+					sources[b.Name] = ""
+					if files := l.nativeMCP(b); len(files) > 0 {
+						sources[b.Name] = nativeMCPSource(b, files)
+					}
+				}
+			}
+			want[b.Name] = nativeDeliveryToken(b, key, sources[b.Name])
 		}
 		if !maps.Equal(want, st.Wanted[key]) {
 			resync("a plugin change")
