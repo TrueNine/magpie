@@ -299,3 +299,60 @@ func TestCtxModeStatsNothingYet(t *testing.T) {
 		t.Errorf("CONTEXT_MODE_DATA_DIR, schema 7: %+v %v", s, err)
 	}
 }
+
+// TestCtxModeStatsRootDBAndISO8601 verifies that root/context.db (used by
+// standalone plugins such as Antigravity) and ISO8601 TEXT created_at values
+// are included alongside projects/*/context.db.
+func TestCtxModeStatsRootDBAndISO8601(t *testing.T) {
+	h := sandbox(t)
+	root := filepath.Join(h, ".context-mode")
+	if err := os.MkdirAll(root, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CONTEXT_MODE_DATA_DIR", root)
+	ctxFreshMemo(t)
+
+	db, err := sql.Open("sqlite", filepath.Join(root, "context.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = db.Exec(`
+		CREATE TABLE events (
+			seq INTEGER PRIMARY KEY AUTOINCREMENT,
+			session_id TEXT NOT NULL,
+			worktree TEXT NOT NULL,
+			agent TEXT NOT NULL,
+			kind TEXT NOT NULL,
+			tool TEXT,
+			key TEXT,
+			path TEXT,
+			ok INTEGER,
+			exit_code INTEGER,
+			bytes INTEGER,
+			body TEXT,
+			turn INTEGER NOT NULL,
+			sandbox_bytes INTEGER NOT NULL DEFAULT 0,
+			returned_bytes INTEGER NOT NULL DEFAULT 0,
+			created_at TEXT NOT NULL,
+			accessed_at TEXT NOT NULL
+		);
+		INSERT INTO events (session_id, worktree, agent, kind, tool, turn, sandbox_bytes, returned_bytes, created_at, accessed_at)
+		VALUES ('s-ag', '/tmp', 'antigravity', 'interception', 'run_command', 0, 32768, 0, '2026-12-14T00:12:04.448Z', '2026-12-14T00:12:04.448Z');
+	`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+
+	s, err := ReadCtxModeStats()
+	if err != nil {
+		t.Fatalf("ReadCtxModeStats: %v", err)
+	}
+	if s.Calls != 1 || s.Saved != 32768 || s.Agents["antigravity"].Calls != 1 || s.Agents["antigravity"].Saved != 32768 {
+		t.Fatalf("unexpected stats: %+v", s)
+	}
+	wantDate := time.Date(2026, 12, 14, 0, 12, 4, 0, time.UTC).Local().Format("2006-01-02")
+	if len(s.Days) != 1 || s.Days[0].Date != wantDate || s.Days[0].Saved != 32768 {
+		t.Fatalf("unexpected days (want %s): %+v", wantDate, s.Days)
+	}
+}

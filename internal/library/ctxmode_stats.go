@@ -107,30 +107,20 @@ func ReadCtxModeStats() (*CtxModeStats, error) {
 	return s, nil
 }
 
-// ctxDatabases are the projects' databases under root, and a stamp of
-// their files that changes when any of them does.
+// ctxDatabases are the projects' databases under root (plus root/context.db
+// used by standalone plugins such as Antigravity), and a stamp of their
+// files that changes when any of them does.
 func ctxDatabases(root string) (dbs []string, stamp string, err error) {
-	dir := filepath.Join(root, "projects")
-	ents, err := os.ReadDir(dir)
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil, "", nil
-	}
-	if err != nil {
-		return nil, "", fmt.Errorf("can't read %s: %w", dir, err)
-	}
 	var b strings.Builder
-	b.WriteString(dir)
-	for _, e := range ents {
-		if !e.IsDir() {
-			continue
-		}
-		p := filepath.Join(dir, e.Name(), "context.db")
+	b.WriteString(root)
+
+	addDB := func(p string) error {
 		fi, err := os.Stat(p)
 		if errors.Is(err, fs.ErrNotExist) {
-			continue // a project folder with no database (yet): nothing to count
+			return nil
 		}
 		if err != nil {
-			return nil, "", fmt.Errorf("can't read %s: %w", p, err)
+			return fmt.Errorf("can't read %s: %w", p, err)
 		}
 		dbs = append(dbs, p)
 		fmt.Fprintf(&b, "|%s %d %d", p, fi.Size(), fi.ModTime().UnixNano())
@@ -138,6 +128,31 @@ func ctxDatabases(root string) (dbs []string, stamp string, err error) {
 		// as readers come and go, magpie's included, so it isn't stamped
 		if fi, err := os.Stat(p + "-wal"); err == nil {
 			fmt.Fprintf(&b, " wal %d %d", fi.Size(), fi.ModTime().UnixNano())
+		}
+		return nil
+	}
+
+	if err := addDB(filepath.Join(root, "context.db")); err != nil {
+		return nil, "", err
+	}
+
+	dir := filepath.Join(root, "projects")
+	ents, err := os.ReadDir(dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		if len(dbs) == 0 {
+			return nil, "", nil
+		}
+		return dbs, b.String(), nil
+	}
+	if err != nil {
+		return nil, "", fmt.Errorf("can't read %s: %w", dir, err)
+	}
+	for _, e := range ents {
+		if !e.IsDir() {
+			continue
+		}
+		if err := addDB(filepath.Join(dir, e.Name(), "context.db")); err != nil {
+			return nil, "", err
 		}
 	}
 	return dbs, b.String(), nil
@@ -274,8 +289,9 @@ func readCtxDBOnce(path string, wal sqlitedb.WAL) ([]ctxSlot, error) {
 	if slices.Contains(cols, "subagent") {
 		sub = "COALESCE(subagent, '')"
 	}
-	rows, err := db.Query(`SELECT created_at / 900000 AS slot, session_id, agent, ` + sub + `, COUNT(*),
-		COALESCE(SUM(sandbox_bytes), 0), COALESCE(SUM(returned_bytes), 0), COALESCE(MAX(created_at), 0)
+	tsMs := `CASE WHEN typeof(created_at) IN ('integer', 'real') THEN CAST(created_at AS INTEGER) ELSE CAST((julianday(created_at) - 2440587.5) * 86400000 AS INTEGER) END`
+	rows, err := db.Query(`SELECT (` + tsMs + `) / 900000 AS slot, session_id, agent, ` + sub + `, COUNT(*),
+		COALESCE(SUM(sandbox_bytes), 0), COALESCE(SUM(returned_bytes), 0), COALESCE(MAX(` + tsMs + `), 0)
 		FROM events WHERE ` + ctxCalls + ` GROUP BY slot, session_id, agent, ` + sub)
 	if err != nil {
 		return nil, err
