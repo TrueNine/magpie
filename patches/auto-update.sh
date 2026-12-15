@@ -25,12 +25,14 @@ if ! flock -n 9; then
 fi
 
 echo "[magpie-update] Fetching origin/main in $REPO_DIR..."
-git -C "$REPO_DIR" fetch --no-tags origin main
+git -C "$REPO_DIR" fetch --tags origin main
 
 UPSTREAM_SHA="$(git -C "$REPO_DIR" rev-parse origin/main)"
 SHORT_SHA="$(git -C "$REPO_DIR" rev-parse --short "$UPSTREAM_SHA")"
+UPSTREAM_TAG="$(git -C "$REPO_DIR" describe --tags --abbrev=0 origin/main 2>/dev/null || true)"
+UPSTREAM_TAG="${UPSTREAM_TAG#v}"
 PATCHES_HASH="$(sha256sum "$PATCH_DIR"/*.patch | sha256sum | awk '{print $1}')"
-CURRENT_KEY="${UPSTREAM_SHA}:${PATCHES_HASH}"
+CURRENT_KEY="${UPSTREAM_SHA}:${UPSTREAM_TAG}:${PATCHES_HASH}"
 
 if [[ "$FORCE" -ne 1 && -x "$BIN_PATH" && -f "$STATE_FILE" ]]; then
   SAVED_KEY="$(cat "$STATE_FILE" 2>/dev/null || true)"
@@ -63,7 +65,11 @@ else
   BUILD_TAG="patched"
 fi
 
-BUILD_VERSION="${SHORT_SHA}-${BUILD_TAG}"
+if [[ -n "$UPSTREAM_TAG" ]]; then
+  BUILD_VERSION="${UPSTREAM_TAG}+${SHORT_SHA}.${BUILD_TAG}"
+else
+  BUILD_VERSION="${SHORT_SHA}-${BUILD_TAG}"
+fi
 echo "[magpie-update] Building magpie ($BUILD_VERSION)..."
 make -C "$WT_DIR" build-release VERSION="$BUILD_VERSION"
 
