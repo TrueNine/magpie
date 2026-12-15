@@ -66,7 +66,7 @@ else
 fi
 
 if [[ -n "$UPSTREAM_TAG" ]]; then
-  BUILD_VERSION="${UPSTREAM_TAG}+${SHORT_SHA}.${BUILD_TAG}"
+  BUILD_VERSION="${UPSTREAM_TAG}"
 else
   BUILD_VERSION="${SHORT_SHA}-${BUILD_TAG}"
 fi
